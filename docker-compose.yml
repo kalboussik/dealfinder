@@ -1,0 +1,19 @@
+services:
+  dealfinder:
+    build: .
+    container_name: dealfinder
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DEALFINDER_CONFIG: /srv/config.yaml
+      DB_PATH: /srv/data/deals.db
+    volumes:
+      - ./config.yaml:/srv/config.yaml:ro
+      - ./data:/srv/data
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8080/healthz')"]
+      interval: 60s
+      timeout: 5s
+      retries: 3

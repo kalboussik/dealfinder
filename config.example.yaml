@@ -1,0 +1,64 @@
+# ── Deal finder config ─────────────────────────────────────────────
+# Copy to config.yaml and edit. Secrets go in .env, not here.
+
+scan_interval_min: 10        # minutes between scans (keep >= 5)
+
+# A listing becomes a deal only if BOTH are true:
+min_margin: 20               # net profit after all fees & shipping (EUR)
+min_discount_pct: 25         # at least 25% below the market median
+
+resale_factor: 0.95          # expected LBC sale price = market median × this
+min_comparables: 5           # prices needed before auto-estimating the market
+
+# Costs (EUR)
+shipping_in: 6.0             # default shipping to you when the source doesn't say
+shipping_out_seller: 0.0     # what you pay to ship to the LBC buyer (0 = buyer pays)
+lbc_fee: 0.0                 # Leboncoin fee on your side
+vinted_fee_fixed: 0.70       # Vinted buyer protection: 0.70 € + 5 %
+vinted_fee_pct: 5.0
+round_to: 5                  # LBC price rounded down to a multiple of 5 €
+
+global_exclude: []           # extra words that disqualify a listing
+
+# ── What to watch ──────────────────────────────────────────────────
+# query        : search text (same as you'd type on the site)
+# max_buy      : never alert above this purchase price
+# resale_price : optional. Fix the expected LBC price if you know it
+#                (more reliable than auto-estimate for niche items)
+# exclude      : extra words to skip for this watch
+# sources      : [ebay, vinted]
+watches:
+  - name: switch-oled
+    query: nintendo switch oled
+    max_buy: 200
+    exclude: [jeu, jeux, manette seule, dock seul]
+    lbc_category: Consoles
+
+  - name: ps5
+    query: playstation 5 console
+    max_buy: 330
+    exclude: [jeu, manette seule, digital edition]   # remove 'digital edition' if you want both
+    lbc_category: Consoles
+
+  - name: airpods-pro-2
+    query: airpods pro 2
+    max_buy: 120
+    exclude: [écouteur seul, boitier seul, left, right, gauche, droit]
+    lbc_category: Image & Son
+
+  - name: iphone-13
+    query: iphone 13 128go
+    max_buy: 280
+    exclude: [mini, pro, reconditionné]
+    lbc_category: Téléphones & Objets connectés
+
+  - name: macbook-air-m1
+    query: macbook air m1
+    max_buy: 450
+    resale_price: 580          # example of a fixed resale price
+    lbc_category: Informatique
+
+  - name: steam-deck
+    query: steam deck
+    max_buy: 280
+    lbc_category: Consoles
