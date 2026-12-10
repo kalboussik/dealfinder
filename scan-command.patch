@@ -1,0 +1,140 @@
+diff --git a/app/main.py b/app/main.py
+index 7d1c0bf..771f848 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -27,6 +27,7 @@ def build():
+                "vinted": VintedSource()}
+     bot = TelegramBot(s.telegram_token, s.telegram_chat_id, db)
+     scanner = Scanner(s, db, sources, bot)
++    bot.scanner = scanner
+     return s, db, sources, bot, scanner
+ 
+ 
+diff --git a/app/scanner.py b/app/scanner.py
+index cf7850d..f1ceeb2 100644
+--- a/app/scanner.py
++++ b/app/scanner.py
+@@ -16,10 +16,20 @@ class Scanner:
+     def __init__(self, s: Settings, db: DB, sources: dict, bot=None):
+         self.s, self.db, self.sources, self.bot = s, db, sources, bot
+         self.last_run: dict = {}
++        self.lock = asyncio.Lock()   # never run two scans at the same time
+ 
+-    async def scan_once(self) -> list[int]:
++    @property
++    def busy(self) -> bool:
++        return self.lock.locked()
++
++    async def scan_once(self, only: str | None = None) -> list[int]:
++        async with self.lock:
++            return await self._scan(only)
++
++    async def _scan(self, only: str | None) -> list[int]:
+         new_deals: list[int] = []
+-        for w in self.s.watches:
++        watches = [w for w in self.s.watches if not only or w.name == only]
++        for w in watches:
+             items = []
+             for src_name in w.sources:
+                 src = self.sources.get(src_name)
+diff --git a/app/telegram.py b/app/telegram.py
+index 4303759..c71c67f 100644
+--- a/app/telegram.py
++++ b/app/telegram.py
+@@ -60,6 +60,7 @@ class TelegramBot:
+         self.api = f"https://api.telegram.org/bot{token}"
+         self.http = httpx.AsyncClient(timeout=40)
+         self.paused = False
++        self.scanner = None   # set in main.py, used by /scan
+ 
+     @property
+     def enabled(self) -> bool:
+@@ -86,6 +87,34 @@ class TelegramBot:
+                 return
+         await self.send(caption, reply_markup=kb)
+ 
++    # --- /scan ------------------------------------------------------------
++    async def cmd_scan(self, only: str | None):
++        sc = self.scanner
++        if not sc:
++            return await self.send("Scanner indisponible")
++        if only and only not in {w.name for w in sc.s.watches}:
++            return await self.send(f"Recherche « {_e(only)} » inconnue. Voir /watches")
++        if sc.busy:
++            return await self.send("⏳ Un scan est déjà en cours, résultat dans quelques instants.")
++        await self.send(f"🔎 Scan lancé{' : ' + _e(only) if only else ''}…")
++        # run in background so the bot keeps answering meanwhile
++        asyncio.create_task(self._scan_and_report(only))
++
++    async def _scan_and_report(self, only: str | None):
++        try:
++            ids = await self.scanner.scan_once(only)
++        except Exception as e:
++            return await self.send(f"❌ Scan échoué : {_e(e)}")
++        runs = self.scanner.last_run
++        names = [only] if only else [w.name for w in self.scanner.s.watches]
++        lines = []
++        for n in names:
++            r = runs.get(n, {})
++            lines.append(f"• {_e(n)} : {r.get('items', 0)} annonces, {r.get('fresh', 0)} nouvelles")
++        total = sum(runs.get(n, {}).get("items", 0) for n in names)
++        warn = "\n⚠️ Aucune annonce trouvée : vérifie les logs (source bloquée ?)" if total == 0 else ""
++        await self.send(f"✅ Scan terminé — <b>{len(ids)} deal(s)</b>\n" + "\n".join(lines) + warn)
++
+     # --- incoming updates -------------------------------------------------
+     async def poll_forever(self):
+         offset = 0
+@@ -130,11 +159,20 @@ class TelegramBot:
+         if cmd in ("/start", "/help"):
+             await self.send(
+                 "🤖 <b>Deal finder</b>\n"
++                "/scan – lancer une recherche maintenant\n"
++                "/scan NOM – une seule recherche (voir /watches)\n"
++                "/watches – liste des recherches\n"
+                 "/stats – profit et stock\n"
+                 "/draft ID – régénérer le brouillon LBC\n"
+                 "/listed ID – marquer comme publié sur LBC\n"
+                 "/sold ID PRIX – marquer comme vendu\n"
+                 "/pause, /resume – couper/reprendre les alertes")
++        elif cmd == "/scan":
++            await self.cmd_scan(args[0] if args else None)
++        elif cmd == "/watches" and self.scanner:
++            lines = [f"• <code>{_e(w.name)}</code> — {_e(w.query)} (max {w.max_buy:.0f} €)"
++                     for w in self.scanner.s.watches]
++            await self.send("🔎 <b>Recherches</b>\n" + "\n".join(lines))
+         elif cmd == "/stats":
+             s = self.db.stats()
+             await self.send(
+diff --git a/tests/test_all.py b/tests/test_all.py
+index f50e423..f34fc73 100644
+--- a/tests/test_all.py
++++ b/tests/test_all.py
+@@ -147,3 +147,28 @@ def test_dashboard(tmp_path):
+     assert "Brouillon Leboncoin" in r.text
+     c.post(f"/deal/{did}/sold", data={"price": "230"}, auth=("admin", "pw"))
+     assert db.get_deal(did)["sold_price"] == 230
++
++
++def test_scan_command(tmp_path, monkeypatch):
++    monkeypatch.setattr("app.scanner.random.uniform", lambda a, b: 0)
++    db = DB(str(tmp_path / "d.db"))
++    market = [item(p, f"Switch OLED annonce {i}") for i, p in enumerate(MARKET)]
++    sent = []
++
++    def handler(req: httpx.Request):
++        sent.append(json.loads(req.content or b"{}").get("text", ""))
++        return httpx.Response(200, json={"ok": True, "result": []})
++
++    bot = TelegramBot("T", "42", db)
++    bot.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
++    bot.scanner = Scanner(S, db, {"vinted": FakeSource(market + [item(140, "Switch OLED bon plan")])}, bot)
++
++    async def go():
++        await bot.handle({"message": {"chat": {"id": 42}, "text": "/scan"}})
++        await asyncio.sleep(0.1)  # let background scan finish
++        await bot.handle({"message": {"chat": {"id": 42}, "text": "/scan inconnu"}})
++        await bot.handle({"message": {"chat": {"id": 42}, "text": "/watches"}})
++    asyncio.run(go())
++    txt = "\n".join(sent)
++    assert "Scan lancé" in txt and "1 deal(s)" in txt and "9 annonces" in txt
++    assert "inconnue" in txt and "switch oled" in txt

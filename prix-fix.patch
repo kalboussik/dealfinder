@@ -1,0 +1,448 @@
+diff --git a/app/config.py b/app/config.py
+index a5e192f..d5dc495 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -18,6 +18,7 @@ class Watch:
+     exclude: list[str] = field(default_factory=list)
+     sources: list[str] = field(default_factory=lambda: ["ebay", "vinted"])
+     lbc_category: str = "Informatique"
++    must: list[str] = field(default_factory=list)  # title must match; "a|b" = a OR b
+ 
+ 
+ @dataclass
+@@ -26,8 +27,8 @@ class Settings:
+     scan_interval_min: int = 10
+     min_margin: float = 20.0
+     min_discount_pct: float = 25.0      # item must be >= X% below market median
+-    resale_factor: float = 0.95         # expected LBC price = market median * factor
+-    min_comparables: int = 5            # need this many prices before auto-estimating
++    resale_factor: float = 0.85         # asking prices > sale prices: LBC price = median * factor
++    min_comparables: int = 10           # need this many prices before auto-estimating
+     shipping_in: float = 6.0            # what you pay to receive an item (if not given by source)
+     shipping_out_seller: float = 0.0    # what YOU pay to ship to LBC buyer (0 = buyer pays)
+     lbc_fee: float = 0.0                # LBC fee charged to seller (0 for private sellers)
+diff --git a/app/db.py b/app/db.py
+index 56fc506..754da6c 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -21,8 +21,14 @@ CREATE TABLE IF NOT EXISTS deals (
+     sold_price REAL, created_at REAL, updated_at REAL,
+     UNIQUE(source, ext_id)
+ );
++CREATE TABLE IF NOT EXISTS overrides (watch TEXT PRIMARY KEY, resale_price REAL);
+ """
+ 
++MIGRATIONS = [
++    "ALTER TABLE deals ADD COLUMN n_comps INTEGER",
++    "ALTER TABLE deals ADD COLUMN price_source TEXT",
++]
++
+ 
+ class DB:
+     def __init__(self, path: str):
+@@ -30,6 +36,12 @@ class DB:
+         self.conn = sqlite3.connect(path, check_same_thread=False)
+         self.conn.row_factory = sqlite3.Row
+         self.conn.executescript(SCHEMA)
++        for m in MIGRATIONS:          # upgrade older databases in place
++            try:
++                self.conn.execute(m)
++            except sqlite3.OperationalError:
++                pass
++        self.conn.commit()
+ 
+     # --- listings / comparables -------------------------------------------
+     def is_seen(self, source: str, ext_id: str) -> bool:
+@@ -52,6 +64,26 @@ class DB:
+         ).fetchall()
+         return [r["price"] for r in rows]
+ 
++    def reset_listings(self, watch: str | None = None) -> int:
++        if watch:
++            cur = self.conn.execute("DELETE FROM listings WHERE watch=?", (watch,))
++        else:
++            cur = self.conn.execute("DELETE FROM listings")
++        self.conn.commit()
++        return cur.rowcount
++
++    # --- manual resale prices (set from Telegram) -------------------------
++    def get_override(self, watch: str) -> float | None:
++        r = self.conn.execute("SELECT resale_price FROM overrides WHERE watch=?", (watch,)).fetchone()
++        return r["resale_price"] if r else None
++
++    def set_override(self, watch: str, price: float | None):
++        if price is None:
++            self.conn.execute("DELETE FROM overrides WHERE watch=?", (watch,))
++        else:
++            self.conn.execute("INSERT OR REPLACE INTO overrides VALUES (?,?)", (watch, price))
++        self.conn.commit()
++
+     # --- deals ------------------------------------------------------------
+     def add_deal(self, d: dict) -> int | None:
+         d = {**d, "created_at": time.time(), "updated_at": time.time()}
+diff --git a/app/pricing.py b/app/pricing.py
+index 4344285..7e732ff 100644
+--- a/app/pricing.py
++++ b/app/pricing.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ import math
+ import re
+ import statistics
++import unicodedata
+ 
+ from .config import Settings, Watch
+ from .sources.base import Item
+@@ -26,6 +27,40 @@ def is_excluded(title: str, watch: Watch, s: Settings) -> bool:
+     return any(re.search(rf"(?<!\w){re.escape(w.lower())}(?:e|s|es)?(?!\w)", t) for w in words)
+ 
+ 
++def _norm(t: str) -> str:
++    t = unicodedata.normalize("NFKD", t.lower())
++    return "".join(c for c in t if not unicodedata.combining(c))
++
++
++def _has(t: str, t_compact: str, phrase: str) -> bool:
++    """All words of `phrase` appear in title t (whole words, or glued: '128 go' == '128go')."""
++    for tok in _norm(phrase).split():
++        if len(tok) < 2:
++            continue
++        if not re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", t) and tok not in t_compact:
++            return False
++    return True
++
++
++def is_relevant(title: str, watch: Watch) -> bool:
++    """Is this listing really the watched product?
++    Default: every word of the query must be in the title.
++    With `must: ["ps5|playstation 5", "slim"]`: each entry must match,
++    and '|' separates accepted alternatives."""
++    t = _norm(title)
++    t_compact = re.sub(r"\s+", "", t)
++    rules = watch.must or [watch.query]
++    return all(any(_has(t, t_compact, alt) for alt in rule.split("|")) for rule in rules)
++
++
++def market_stats(prices: list[float]) -> dict | None:
++    p = sorted(x for x in prices if x > 0)
++    if not p:
++        return None
++    q = statistics.quantiles(p, n=4) if len(p) >= 4 else [p[0], statistics.median(p), p[-1]]
++    return {"n": len(p), "p25": q[0], "median": q[1], "p75": q[2]}
++
++
+ def buy_cost(item: Item, s: Settings) -> float:
+     if item.source == "vinted":
+         fee = item.fee if item.fee is not None else s.vinted_fee_fixed + item.price * s.vinted_fee_pct / 100
+@@ -49,20 +84,24 @@ def round_price(x: float, step: int) -> float:
+     return float(max(step, math.floor(x / step) * step)) if step > 1 else round(x)
+ 
+ 
+-def evaluate(item: Item, watch: Watch, comparables: list[float], s: Settings) -> dict | None:
++def evaluate(item: Item, watch: Watch, comparables: list[float], s: Settings,
++             override: float | None = None) -> dict | None:
+     if item.price <= 0 or item.price > watch.max_buy or is_excluded(item.title, watch, s):
+         return None
++    if not is_relevant(item.title, watch):
++        return None
+ 
+     median = market_median(comparables)
+-    if watch.resale_price:
+-        resale = watch.resale_price
++    fixed = override or watch.resale_price
++    if fixed:
++        resale = fixed
+     elif median and len(comparables) >= s.min_comparables:
+         resale = median * s.resale_factor
+     else:
+         return None  # not enough data yet to judge
+ 
+     # Must be clearly below the market, not just "cheap"
+-    ref = median or watch.resale_price
++    ref = fixed or median
+     discount = (1 - item.price / ref) * 100 if ref else 0
+     if discount < s.min_discount_pct:
+         return None
+@@ -82,4 +121,5 @@ def evaluate(item: Item, watch: Watch, comparables: list[float], s: Settings) ->
+         "market_median": round(median, 2) if median else None,
+         "resale_est": round(resale, 2), "net_margin": round(net, 2),
+         "lbc_price": lbc_price, "lbc_category": watch.lbc_category,
++        "n_comps": len(comparables), "price_source": "fixe" if fixed else "auto",
+     }
+diff --git a/app/scanner.py b/app/scanner.py
+index f1ceeb2..dd118d6 100644
+--- a/app/scanner.py
++++ b/app/scanner.py
+@@ -7,7 +7,7 @@ import random
+ 
+ from .config import Settings
+ from .db import DB
+-from .pricing import evaluate, is_excluded
++from .pricing import evaluate, is_excluded, is_relevant
+ 
+ log = logging.getLogger("scanner")
+ 
+@@ -49,7 +49,8 @@ class Scanner:
+             for it in items:
+                 if self.db.is_seen(it.source, it.ext_id):
+                     continue
+-                if not is_excluded(it.title, w, self.s):
++                # only same-product listings count as market comparables
++                if not is_excluded(it.title, w, self.s) and is_relevant(it.title, w):
+                     self.db.add_listing(it.source, it.ext_id, w.name, it.title, it.price)
+                 else:
+                     self.db.add_listing(it.source, it.ext_id, w.name, it.title, 0)
+@@ -57,8 +58,9 @@ class Scanner:
+ 
+             # 2) evaluate fresh listings against the market
+             comps = self.db.recent_prices(w.name)
++            override = self.db.get_override(w.name)
+             for it in fresh:
+-                d = evaluate(it, w, comps, self.s)
++                d = evaluate(it, w, comps, self.s, override)
+                 if not d:
+                     continue
+                 deal_id = self.db.add_deal(d)
+diff --git a/app/telegram.py b/app/telegram.py
+index c71c67f..7e9fc16 100644
+--- a/app/telegram.py
++++ b/app/telegram.py
+@@ -9,6 +9,7 @@ import httpx
+ 
+ from .db import DB
+ from .listing import make_draft
++from .pricing import market_stats
+ 
+ log = logging.getLogger("telegram")
+ 
+@@ -20,13 +21,16 @@ def _e(x) -> str:
+ 
+ 
+ def deal_caption(d: dict) -> str:
+-    median = f"{d['market_median']:.0f} €" if d.get("market_median") else "fixé"
++    median = f"{d['market_median']:.0f} €" if d.get("market_median") else "—"
++    if d.get("n_comps"):
++        median += f" ({d['n_comps']} annonces)"
++    basis = "prix fixé par toi" if d.get("price_source") == "fixe" else "estimé auto"
+     return (
+         f"<b>{_e(d['title'])}</b>\n"
+         f"{SRC_ICON.get(d['source'], d['source'])} · watch <i>{_e(d['watch'])}</i>\n\n"
+         f"💶 Prix : <b>{d['buy_price']:.2f} €</b> (coût total {d['buy_cost']:.2f} €)\n"
+         f"📊 Médiane marché : {median}\n"
+-        f"🏷 Prix LBC conseillé : <b>{d['lbc_price']:.0f} €</b>\n"
++        f"🏷 Prix LBC conseillé : <b>{d['lbc_price']:.0f} €</b> ({basis})\n"
+         f"✅ Marge nette : <b>+{d['net_margin']:.2f} €</b>\n"
+         f"État : {_e(d.get('condition') or '?')}"
+     )
+@@ -115,6 +119,45 @@ class TelegramBot:
+         warn = "\n⚠️ Aucune annonce trouvée : vérifie les logs (source bloquée ?)" if total == 0 else ""
+         await self.send(f"✅ Scan terminé — <b>{len(ids)} deal(s)</b>\n" + "\n".join(lines) + warn)
+ 
++    # --- /marche /prix /reset ---------------------------------------------
++    async def cmd_market(self, cmd: str, args: list[str]):
++        names = [w.name for w in self.scanner.s.watches]
++        name = args[0] if args else None
++        if name and name not in names:
++            return await self.send(f"Recherche « {_e(name)} » inconnue. Voir /watches")
++
++        if cmd == "/reset":
++            n = self.db.reset_listings(name)
++            return await self.send(f"🧹 {n} prix effacés{' pour ' + _e(name) if name else ''}. "
++                                   "Le marché sera réappris aux prochains scans.")
++
++        if cmd == "/prix":
++            if len(args) < 2:
++                return await self.send("Usage : <code>/prix NOM 250</code> ou <code>/prix NOM auto</code>")
++            if args[1].lower() == "auto":
++                self.db.set_override(name, None)
++                return await self.send(f"Prix de revente de {_e(name)} : estimation automatique")
++            price = float(args[1].replace(",", ".").replace("€", ""))
++            self.db.set_override(name, price)
++            return await self.send(f"✅ Prix de revente LBC de {_e(name)} fixé à <b>{price:.0f} €</b>")
++
++        # /marche
++        f = self.scanner.s.resale_factor
++        lines = []
++        for n in ([name] if name else names):
++            st = market_stats(self.db.recent_prices(n))
++            ov = self.db.get_override(n)
++            if not st:
++                line = f"• <b>{_e(n)}</b> : pas encore de données"
++            else:
++                line = (f"• <b>{_e(n)}</b> : {st['n']} annonces · bas {st['p25']:.0f} € · "
++                        f"médiane {st['median']:.0f} € · haut {st['p75']:.0f} € → "
++                        f"LBC estimé {st['median'] * f:.0f} €")
++            if ov:
++                line += f" · <b>fixé {ov:.0f} €</b>"
++            lines.append(line)
++        await self.send("📊 <b>Marché (30 j, prix demandés)</b>\n" + "\n".join(lines))
++
+     # --- incoming updates -------------------------------------------------
+     async def poll_forever(self):
+         offset = 0
+@@ -162,6 +205,9 @@ class TelegramBot:
+                 "/scan – lancer une recherche maintenant\n"
+                 "/scan NOM – une seule recherche (voir /watches)\n"
+                 "/watches – liste des recherches\n"
++                "/marche NOM – prix du marché observés\n"
++                "/prix NOM 250 – fixer le prix de revente (ou <code>auto</code>)\n"
++                "/reset NOM – effacer l'historique de prix (ou tout)\n"
+                 "/stats – profit et stock\n"
+                 "/draft ID – régénérer le brouillon LBC\n"
+                 "/listed ID – marquer comme publié sur LBC\n"
+@@ -173,6 +219,8 @@ class TelegramBot:
+             lines = [f"• <code>{_e(w.name)}</code> — {_e(w.query)} (max {w.max_buy:.0f} €)"
+                      for w in self.scanner.s.watches]
+             await self.send("🔎 <b>Recherches</b>\n" + "\n".join(lines))
++        elif cmd in ("/marche", "/prix", "/reset") and self.scanner:
++            await self.cmd_market(cmd, args)
+         elif cmd == "/stats":
+             s = self.db.stats()
+             await self.send(
+diff --git a/config.example.yaml b/config.example.yaml
+index b967a84..d6531ec 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -7,8 +7,9 @@ scan_interval_min: 10        # minutes between scans (keep >= 5)
+ min_margin: 20               # net profit after all fees & shipping (EUR)
+ min_discount_pct: 25         # at least 25% below the market median
+ 
+-resale_factor: 0.95          # expected LBC sale price = market median × this
+-min_comparables: 5           # prices needed before auto-estimating the market
++resale_factor: 0.85          # expected LBC sale price = market median × this
++                             # (comparables are ASKING prices, real sales are lower)
++min_comparables: 10          # prices needed before auto-estimating the market
+ 
+ # Costs (EUR)
+ shipping_in: 6.0             # default shipping to you when the source doesn't say
+@@ -21,35 +22,43 @@ round_to: 5                  # LBC price rounded down to a multiple of 5 €
+ global_exclude: []           # extra words that disqualify a listing
+ 
+ # ── What to watch ──────────────────────────────────────────────────
+-# query        : search text (same as you'd type on the site)
++# query        : search text sent to Vinted/eBay
+ # max_buy      : never alert above this purchase price
+-# resale_price : optional. Fix the expected LBC price if you know it
+-#                (more reliable than auto-estimate for niche items)
+-# exclude      : extra words to skip for this watch
++# must         : optional. Words the TITLE must contain to count as the same
++#                product (default: every word of `query`). "a|b" = a OR b.
++#                Prevents games, accessories or other models from skewing prices.
++# resale_price : optional. Fixed expected LBC price (most reliable).
++#                Can also be set from Telegram: /prix NAME 250
++# exclude      : extra words that disqualify a listing
+ # sources      : [ebay, vinted]
+ watches:
+   - name: switch-oled
+-    query: nintendo switch oled
++    query: switch oled
++    must: ["switch", "oled"]
+     max_buy: 200
+-    exclude: [jeu, jeux, manette seule, dock seul]
++    exclude: [jeu, jeux, manette seule, dock seul, lite]
+     lbc_category: Consoles
+ 
+   - name: ps5
+-    query: playstation 5 console
++    query: ps5
++    must: ["ps5|playstation 5"]
+     max_buy: 330
+-    exclude: [jeu, manette seule, digital edition]   # remove 'digital edition' if you want both
++    exclude: [jeu, jeux, manette seule, manette, casque, volant, fifa, fc 25, fc 26, cod, gta,
++              digital edition, portal]
+     lbc_category: Consoles
+ 
+   - name: airpods-pro-2
+     query: airpods pro 2
++    must: ["airpods", "pro", "2|2e|2eme|2nd|usb-c|usb c"]
+     max_buy: 120
+-    exclude: [écouteur seul, boitier seul, left, right, gauche, droit]
++    exclude: [écouteur seul, boitier seul, left, right, gauche, droit, max]
+     lbc_category: Image & Son
+ 
+   - name: iphone-13
+-    query: iphone 13 128go
++    query: iphone 13
++    must: ["iphone", "13", "128|128go|128gb|128 go|128 gb"]
+     max_buy: 280
+-    exclude: [mini, pro, reconditionné]
++    exclude: [mini, pro, max, reconditionné]
+     lbc_category: Téléphones & Objets connectés
+ 
+   - name: macbook-air-m1
+@@ -61,4 +70,5 @@ watches:
+   - name: steam-deck
+     query: steam deck
+     max_buy: 280
++    exclude: [dock seul, jeu, jeux, sacoche]
+     lbc_category: Consoles
+diff --git a/tests/test_all.py b/tests/test_all.py
+index 2cf6fdf..a086e63 100644
+--- a/tests/test_all.py
++++ b/tests/test_all.py
+@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
+ from app.config import Settings, Watch
+ from app.db import DB
+ from app.listing import make_draft
+-from app.pricing import buy_cost, evaluate, is_excluded
++from app.pricing import buy_cost, evaluate, is_excluded, is_relevant
+ from app.scanner import Scanner
+ from app.sources.base import Item
+ from app.sources.ebay import EbaySource
+@@ -16,7 +16,7 @@ from app.telegram import TelegramBot, deal_caption, draft_message
+ from app.web import create_app
+ 
+ W = Watch(name="switch", query="switch oled", max_buy=200)
+-S = Settings(watches=[W], dashboard_password="pw")
++S = Settings(watches=[W], dashboard_password="pw", min_comparables=5, resale_factor=0.95)
+ MARKET = [250, 260, 255, 270, 245, 265, 258, 252]
+ 
+ 
+@@ -203,3 +203,48 @@ def test_vinted_new_api_flow():
+     api_calls = [s for s in seen if s[1] == "/svc-catalogue/items"]
+     assert api_calls[-1][0] == "api.vinted.fr" and api_calls[-1][2] == "Bearer TOK"
+     assert api_calls[-1][3] == "ANON"
++
++
++def test_relevance_filter():
++    ps5 = Watch(name="ps5", query="ps5", max_buy=330, must=["ps5|playstation 5"])
++    assert is_relevant("Console PlayStation 5 standard", ps5)
++    assert is_relevant("PS5 + 2 manettes", ps5)
++    assert not is_relevant("Xbox Series X", ps5)
++    ip = Watch(name="ip", query="iphone 13", max_buy=300, must=["iphone", "13", "128|128go|128gb"])
++    assert is_relevant("iPhone 13 128 Go bleu", ip)
++    assert is_relevant("Apple iPhone 13 - 128GB", ip)
++    assert not is_relevant("iPhone 12 128go", ip)
++    assert not is_relevant("iPhone 13 256go", ip)
++    assert is_relevant("Nintendo Switch OLED", W)          # default: query words
++    assert not is_relevant("Nintendo Switch Lite", W)
++
++
++def test_unrelated_item_never_a_deal_and_override(tmp_path):
++    assert evaluate(item(50, "Jeu Zelda pour Switch"), W, MARKET, S) is None
++    d = evaluate(item(150), W, MARKET, S, override=230)
++    assert d["lbc_price"] == 230 and d["price_source"] == "fixe"
++    db = DB(str(tmp_path / "d.db"))
++    db.set_override("switch", 230)
++    assert db.get_override("switch") == 230
++    db.set_override("switch", None)
++    assert db.get_override("switch") is None
++
++
++def test_market_commands(tmp_path):
++    db = DB(str(tmp_path / "d.db"))
++    for i, p in enumerate(MARKET):
++        db.add_listing("vinted", str(i), "switch", "x", p)
++    sent = []
++
++    def handler(req):
++        sent.append(json.loads(req.content or b"{}").get("text", ""))
++        return httpx.Response(200, json={"ok": True, "result": []})
++
++    bot = TelegramBot("T", "42", db)
++    bot.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
++    bot.scanner = Scanner(S, db, {}, bot)
++    m = lambda t: asyncio.run(bot.handle({"message": {"chat": {"id": 42}, "text": t}}))
++    m("/marche switch"); assert "8 annonces" in sent[-1] and "médiane" in sent[-1]
++    m("/prix switch 230"); assert db.get_override("switch") == 230
++    m("/prix switch auto"); assert db.get_override("switch") is None
++    m("/reset switch"); assert db.recent_prices("switch") == []

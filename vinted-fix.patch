@@ -1,0 +1,191 @@
+diff --git a/app/sources/vinted.py b/app/sources/vinted.py
+index 1a3a9be..41c63fc 100644
+--- a/app/sources/vinted.py
++++ b/app/sources/vinted.py
+@@ -1,8 +1,12 @@
+-"""Vinted via its public web catalog endpoint (no official API).
++"""Vinted via its public web catalogue endpoint (no official API).
++
++Since Sept 2026 the catalogue lives at https://api.vinted.<tld>/svc-catalogue/items
++and needs the anonymous bearer token (cookie `access_token_web`) and `anon_id`
++that www.vinted.<tld> hands out on a plain visit. No account needed.
+ 
+ Keep the scan interval reasonable (>= 5 min): heavy polling gets your server IP
+-blocked and goes against Vinted's terms. If Vinted blocks you, disable it in
+-config.yaml and rely on eBay.
++blocked and goes against Vinted's terms. If Vinted blocks you, set
++`sources: [ebay]` in config.yaml.
+ """
+ from __future__ import annotations
+ 
+@@ -19,61 +23,103 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+ 
+ 
+ def _money(v) -> float:
+-    if v is None:
++    if v is None or v == "":
+         return 0.0
+     if isinstance(v, dict):
+-        return float(v.get("amount") or 0)
+-    return float(str(v).replace(",", "."))
++        v = v.get("amount", v.get("value", 0))
++    return float(str(v).replace(",", ".").replace("€", "").strip() or 0)
+ 
+ 
+ class VintedSource:
+     name = "vinted"
+ 
+-    def __init__(self, domain: str = "www.vinted.fr"):
+-        self.base = f"https://{domain}"
+-        self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": UA,
+-                                                           "Accept-Language": "fr-FR,fr;q=0.9"})
+-        self._has_session = False
++    def __init__(self, tld: str = "fr"):
++        self.www = f"https://www.vinted.{tld}"
++        self.api = f"https://api.vinted.{tld}"
++        self.http = httpx.AsyncClient(timeout=20, follow_redirects=True, headers={
++            "User-Agent": UA, "Accept-Language": "fr-FR,fr;q=0.9"})
+         self.enabled = True
++        self._logged_shape = False
++
++    def _cookie(self, name: str) -> str:
++        for c in self.http.cookies.jar:
++            if c.name == name:
++                return c.value or ""
++        return ""
+ 
+     async def _session(self):
+-        # Visiting the homepage sets the anonymous session cookie the catalog API needs.
+-        r = await self.http.get(self.base + "/")
+-        r.raise_for_status()
+-        self._has_session = True
++        """Visit the homepage to receive the anonymous token cookies."""
++        self.http.cookies.clear()
++        r = await self.http.get(self.www + "/")
++        if r.status_code >= 400:
++            raise RuntimeError(f"homepage returned {r.status_code}")
++        if not self._cookie("access_token_web"):
++            raise RuntimeError("no access_token_web cookie received (Vinted changed again?)")
++
++    def _headers(self) -> dict:
++        h = {"Accept": "application/json",
++             "Authorization": f"Bearer {self._cookie('access_token_web')}",
++             "Origin": self.www, "Referer": self.www + "/"}
++        if anon := self._cookie("anon_id"):
++            h["X-Anon-Id"] = anon
++        return h
+ 
+     async def search(self, query: str, max_price: float) -> list[Item]:
+-        if not self._has_session:
++        if not self._cookie("access_token_web"):
+             await self._session()
+-        params = {"search_text": query, "order": "newest_first",
++        params = {"search_text": query, "order": "newest_first", "page": 1,
+                   "per_page": 48, "price_to": int(max_price), "currency": "EUR"}
+-        r = await self.http.get(self.base + "/api/v2/catalog/items", params=params,
+-                                headers={"Accept": "application/json"})
+-        if r.status_code == 401:            # session expired, retry once
+-            self._has_session = False
+-            await self._session()
+-            r = await self.http.get(self.base + "/api/v2/catalog/items", params=params,
+-                                    headers={"Accept": "application/json"})
++        url = self.api + "/svc-catalogue/items"
++        r = None
++        for attempt in range(3):
++            r = await self.http.get(url, params=params, headers=self._headers())
++            if r.status_code in (401, 403):          # token expired → new session
++                await self._session()
++                continue
++            if r.status_code == 400 and "order" in params:   # unsupported sort → drop it
++                params.pop("order")
++                continue
++            break
+         r.raise_for_status()
+-        return [self._parse(x, self.base) for x in r.json().get("items", [])]
++        j = r.json()
++        raw = j.get("items") or j.get("data") or []
++        if raw and not self._logged_shape:
++            log.info("vinted item fields: %s", sorted(raw[0].keys()))
++            self._logged_shape = True
++        out = []
++        for x in raw:
++            try:
++                out.append(self._parse(x, self.www))
++            except Exception as e:
++                log.debug("skip unparsable item: %s", e)
++        return out
+ 
+     @staticmethod
+     def _parse(x: dict, base: str) -> Item:
+         price = _money(x.get("price"))
+         fee = x.get("service_fee")
+-        url = x.get("url") or f"{base}/items/{x['id']}"
++        url = x.get("url") or x.get("path") or f"/items/{x['id']}"
+         if url.startswith("/"):
+             url = base + url
++        photo = x.get("photo") or (x.get("photos") or [{}])[0] or {}
++        if isinstance(photo, dict):
++            photo = photo.get("url") or photo.get("full_size_url") or ""
++        status = x.get("status") or x.get("status_title") or ""
++        if isinstance(status, dict):
++            status = status.get("title", "")
++        brand = x.get("brand_title") or ""
++        if not brand and isinstance(x.get("brand"), dict):
++            brand = x["brand"].get("title", "")
+         return Item(
+             source="vinted",
+             ext_id=str(x["id"]),
+             title=x.get("title", ""),
+             price=price,
+             url=url,
+-            photo=(x.get("photo") or {}).get("url", ""),
+-            condition=x.get("status", ""),
+-            brand=x.get("brand_title", ""),
+-            size=x.get("size_title", ""),
+-            fee=_money(fee) if fee is not None else None,
++            photo=photo or "",
++            condition=str(status),
++            brand=brand,
++            size=x.get("size_title", "") or "",
++            fee=_money(fee) if fee not in (None, "") else None,
+             shipping=None,
+         )
+diff --git a/tests/test_all.py b/tests/test_all.py
+index f34fc73..2cf6fdf 100644
+--- a/tests/test_all.py
++++ b/tests/test_all.py
+@@ -172,3 +172,34 @@ def test_scan_command(tmp_path, monkeypatch):
+     txt = "\n".join(sent)
+     assert "Scan lancé" in txt and "1 deal(s)" in txt and "9 annonces" in txt
+     assert "inconnue" in txt and "switch oled" in txt
++
++
++def test_vinted_new_api_flow():
++    seen = []
++
++    def handler(req: httpx.Request):
++        seen.append((req.url.host, req.url.path, req.headers.get("authorization"),
++                     req.headers.get("x-anon-id")))
++        if req.url.host == "www.vinted.fr":
++            return httpx.Response(200, text="<html>", headers=[
++                ("set-cookie", "access_token_web=TOK; Domain=.vinted.fr; Path=/"),
++                ("set-cookie", "anon_id=ANON; Domain=.vinted.fr; Path=/")])
++        if req.url.path == "/svc-catalogue/items":
++            if len([s for s in seen if s[1] == "/svc-catalogue/items"]) == 1:
++                return httpx.Response(401)          # first call: expired → re-session
++            return httpx.Response(200, json={"items": [
++                {"id": 5, "title": "Steam Deck", "price": {"amount": "250.0"},
++                 "path": "/items/5-steam", "photos": [{"url": "p.jpg"}],
++                 "brand": {"title": "Valve"}, "status": "Très bon état"}]})
++        return httpx.Response(404)
++
++    v = VintedSource()
++    v.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
++    items = asyncio.run(v.search("steam deck", 300))
++    assert len(items) == 1
++    it = items[0]
++    assert it.price == 250 and it.url == "https://www.vinted.fr/items/5-steam"
++    assert it.photo == "p.jpg" and it.brand == "Valve" and it.fee is None
++    api_calls = [s for s in seen if s[1] == "/svc-catalogue/items"]
++    assert api_calls[-1][0] == "api.vinted.fr" and api_calls[-1][2] == "Bearer TOK"
++    assert api_calls[-1][3] == "ANON"

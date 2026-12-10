@@ -1,0 +1,401 @@
+diff --git a/README.md b/README.md
+index e3eb9f7..bf8f757 100644
+--- a/README.md
++++ b/README.md
+@@ -72,6 +72,18 @@ Too few → widen the `query` or lower `min_margin`.
+ 
+ Only your `TELEGRAM_CHAT_ID` can control the bot.
+ 
++### Managing watches from Telegram
++| | |
++|---|---|
++| `/watches` · `/watch NAME` | list / details |
++| `/add NAME MAXPRICE search words` | e.g. `/add rtx3080 400 rtx 3080` |
++| `/set NAME field value` | fields: `max`, `recherche`, `mots`, `exclure` (`exclure+`/`exclure-`), `marge`, `prix`, `sources`, `categorie` |
++| `/remove NAME` | delete |
++| `/aide_recherches` | full help in the chat |
++| `/reload_config` | replace everything with config.yaml |
++
++Watches are stored in the database: `config.yaml` only seeds them on the first start.
++
+ ## 4. Notes
+ 
+ - **Vinted** has no official API. The tool reads its public catalog endpoint gently
+diff --git a/app/db.py b/app/db.py
+index 754da6c..c07cb49 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -1,6 +1,7 @@
+ """SQLite storage: seen listings, price history (comparables), deals."""
+ from __future__ import annotations
+ 
++import json
+ import sqlite3
+ import time
+ from pathlib import Path
+@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS deals (
+     UNIQUE(source, ext_id)
+ );
+ CREATE TABLE IF NOT EXISTS overrides (watch TEXT PRIMARY KEY, resale_price REAL);
++CREATE TABLE IF NOT EXISTS watches (name TEXT PRIMARY KEY, data TEXT, position INTEGER);
+ """
+ 
+ MIGRATIONS = [
+@@ -72,6 +74,18 @@ class DB:
+         self.conn.commit()
+         return cur.rowcount
+ 
++    # --- watches (editable from Telegram) ---------------------------------
++    def load_watches(self) -> list[dict] | None:
++        rows = self.conn.execute("SELECT data FROM watches ORDER BY position, name").fetchall()
++        return [json.loads(r["data"]) for r in rows] if rows else None
++
++    def save_watches(self, watches: list[dict]):
++        with self.conn:
++            self.conn.execute("DELETE FROM watches")
++            self.conn.executemany("INSERT INTO watches VALUES (?,?,?)",
++                                  [(w["name"], json.dumps(w, ensure_ascii=False), i)
++                                   for i, w in enumerate(watches)])
++
+     # --- manual resale prices (set from Telegram) -------------------------
+     def get_override(self, watch: str) -> float | None:
+         r = self.conn.execute("SELECT resale_price FROM overrides WHERE watch=?", (watch,)).fetchone()
+diff --git a/app/main.py b/app/main.py
+index 771f848..62930ef 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -13,6 +13,7 @@ from .db import DB
+ from .scanner import Scanner
+ from .sources import EbaySource, VintedSource
+ from .telegram import TelegramBot
++from .watches import sync_on_start
+ from .web import create_app
+ 
+ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
+@@ -23,6 +24,7 @@ log = logging.getLogger("main")
+ def build():
+     s = config.load()
+     db = DB(s.db_path)
++    sync_on_start(s, db)          # watches edited from Telegram live in the DB
+     sources = {"ebay": EbaySource(s.ebay_client_id, s.ebay_client_secret),
+                "vinted": VintedSource()}
+     bot = TelegramBot(s.telegram_token, s.telegram_chat_id, db)
+diff --git a/app/telegram.py b/app/telegram.py
+index 7e9fc16..1095516 100644
+--- a/app/telegram.py
++++ b/app/telegram.py
+@@ -10,6 +10,8 @@ import httpx
+ from .db import DB
+ from .listing import make_draft
+ from .pricing import market_stats
++from .watches import HELP as WATCH_HELP
++from .watches import WatchManager, describe
+ 
+ log = logging.getLogger("telegram")
+ 
+@@ -119,6 +121,32 @@ class TelegramBot:
+         warn = "\n⚠️ Aucune annonce trouvée : vérifie les logs (source bloquée ?)" if total == 0 else ""
+         await self.send(f"✅ Scan terminé — <b>{len(ids)} deal(s)</b>\n" + "\n".join(lines) + warn)
+ 
++    # --- /watch /add /remove /set ----------------------------------------
++    async def cmd_watch(self, cmd: str, text: str):
++        wm = WatchManager(self.scanner.s, self.db)
++        parts = text.split(maxsplit=3)       # cmd, name, arg, rest
++        if len(parts) < 2:
++            return await self.send(WATCH_HELP)
++        name = parts[1].lower()
++        if cmd == "/watch":
++            w = wm.get(name)
++            return await self.send(describe(w, self.scanner.s, self.db.get_override(name))
++                                   if w else f"Recherche « {_e(name)} » inconnue. Voir /watches")
++        if cmd == "/remove":
++            return await self.send(wm.remove(name))
++        if cmd == "/add":
++            if len(parts) < 4:
++                return await self.send("Usage : <code>/add NOM PRIXMAX mots à chercher</code>\n"
++                                       "ex : <code>/add rtx3080 400 rtx 3080</code>")
++            try:
++                return await self.send(wm.add(name, parts[2], parts[3]))
++            except ValueError:
++                return await self.send("PRIXMAX doit être un nombre. ex : <code>/add rtx3080 400 rtx 3080</code>")
++        if cmd == "/set":
++            if len(parts) < 4:
++                return await self.send(WATCH_HELP)
++            return await self.send(wm.set(name, parts[2], parts[3]))
++
+     # --- /marche /prix /reset ---------------------------------------------
+     async def cmd_market(self, cmd: str, args: list[str]):
+         names = [w.name for w in self.scanner.s.watches]
+@@ -205,6 +233,7 @@ class TelegramBot:
+                 "/scan – lancer une recherche maintenant\n"
+                 "/scan NOM – une seule recherche (voir /watches)\n"
+                 "/watches – liste des recherches\n"
++                "/add, /remove, /set – modifier les recherches (/aide_recherches)\n"
+                 "/marche NOM – prix du marché observés\n"
+                 "/prix NOM 250 – fixer le prix de revente (ou <code>auto</code>)\n"
+                 "/reset NOM – effacer l'historique de prix (ou tout)\n"
+@@ -216,9 +245,22 @@ class TelegramBot:
+         elif cmd == "/scan":
+             await self.cmd_scan(args[0] if args else None)
+         elif cmd == "/watches" and self.scanner:
+-            lines = [f"• <code>{_e(w.name)}</code> — {_e(w.query)} (max {w.max_buy:.0f} €)"
+-                     for w in self.scanner.s.watches]
+-            await self.send("🔎 <b>Recherches</b>\n" + "\n".join(lines))
++            ws = self.scanner.s.watches
++            lines = [f"• <code>{_e(w.name)}</code> — {_e(w.query)} (max {w.max_buy:.0f} €)" for w in ws]
++            await self.send("🔎 <b>Recherches</b>\n" + ("\n".join(lines) or "aucune") +
++                            "\n\nDétail : <code>/watch NOM</code> · Modifier : /aide_recherches")
++        elif cmd == "/reload_config" and self.scanner:
++            from dataclasses import asdict
++            from . import config as cfg
++            fresh = cfg.load().watches
++            self.scanner.s.watches[:] = fresh
++            self.db.save_watches([asdict(w) for w in fresh])
++            await self.send(f"🔄 Recherches rechargées depuis config.yaml ({len(fresh)}). "
++                            "Les modifications faites dans le chat sont remplacées.")
++        elif cmd in ("/aide_recherches", "/helpwatch"):
++            await self.send(WATCH_HELP)
++        elif cmd in ("/watch", "/add", "/remove", "/set") and self.scanner:
++            await self.cmd_watch(cmd, text)
+         elif cmd in ("/marche", "/prix", "/reset") and self.scanner:
+             await self.cmd_market(cmd, args)
+         elif cmd == "/stats":
+diff --git a/app/watches.py b/app/watches.py
+new file mode 100644
+index 0000000..e9ef004
+--- /dev/null
++++ b/app/watches.py
+@@ -0,0 +1,168 @@
++"""Manage watches from Telegram. The DB is the source of truth;
++config.yaml only seeds it the very first time."""
++from __future__ import annotations
++
++import html
++import re
++from dataclasses import asdict, fields
++
++from .config import Settings, Watch
++from .db import DB
++
++NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,29}$")
++VALID_SOURCES = {"ebay", "vinted"}
++
++# French field names you type in /set → Watch attribute
++FIELDS = {
++    "max": "max_buy", "recherche": "query", "mots": "must", "exclure": "exclude",
++    "marge": "min_margin", "prix": "resale_price", "sources": "sources",
++    "categorie": "lbc_category", "catégorie": "lbc_category",
++}
++
++HELP = (
++    "🛠 <b>Gérer les recherches</b>\n"
++    "<code>/add NOM PRIXMAX mots à chercher</code>\n"
++    "   ex : <code>/add rtx3080 400 rtx 3080</code>\n"
++    "<code>/remove NOM</code>\n"
++    "<code>/set NOM champ valeur</code> — champs :\n"
++    "• <code>max</code> 250 — prix d'achat maximum\n"
++    "• <code>recherche</code> switch oled — texte envoyé à Vinted/eBay\n"
++    "• <code>mots</code> ps5|playstation 5, slim — mots obligatoires dans le titre "
++    "(<code>|</code> = ou), <code>-</code> pour revenir au défaut\n"
++    "• <code>exclure</code> jeu, manette — remplace la liste · <code>exclure+</code> ajoute · "
++    "<code>exclure-</code> retire\n"
++    "• <code>marge</code> 30 — marge minimum (<code>-</code> = globale)\n"
++    "• <code>prix</code> 300 — prix de revente LBC fixe (<code>-</code> = auto)\n"
++    "• <code>sources</code> vinted, ebay\n"
++    "• <code>categorie</code> Consoles\n"
++    "<code>/watch NOM</code> — détail d'une recherche\n"
++    "<code>/reload_config</code> — remplacer par les recherches de config.yaml"
++)
++
++
++def _e(x) -> str:
++    return html.escape(str(x if x is not None else ""))
++
++
++def _list(v: str) -> list[str]:
++    return [x.strip() for x in v.split(",") if x.strip()]
++
++
++def _num(v: str) -> float:
++    return float(v.replace(",", ".").replace("€", "").strip())
++
++
++def from_dict(d: dict) -> Watch:
++    known = {f.name for f in fields(Watch)}
++    return Watch(**{k: v for k, v in d.items() if k in known})
++
++
++def sync_on_start(s: Settings, db: DB):
++    stored = db.load_watches()
++    if stored:
++        s.watches[:] = [from_dict(d) for d in stored]
++    else:
++        db.save_watches([asdict(w) for w in s.watches])
++
++
++def describe(w: Watch, s: Settings, override: float | None = None) -> str:
++    margin = w.min_margin if w.min_margin is not None else s.min_margin
++    resale = override or w.resale_price
++    lines = [
++        f"🔎 <b>{_e(w.name)}</b>",
++        f"recherche : <code>{_e(w.query)}</code>",
++        f"max achat : {w.max_buy:.0f} € · marge min : {margin:.0f} €",
++        f"prix revente : {f'{resale:.0f} € (fixe)' if resale else 'auto'}",
++        f"mots obligatoires : {_e(', '.join(w.must)) if w.must else '(mots de la recherche)'}",
++        f"exclus : {_e(', '.join(w.exclude)) if w.exclude else '—'}",
++        f"sources : {_e(', '.join(w.sources))} · catégorie : {_e(w.lbc_category)}",
++    ]
++    return "\n".join(lines)
++
++
++class WatchManager:
++    def __init__(self, s: Settings, db: DB):
++        self.s, self.db = s, db
++
++    def get(self, name: str) -> Watch | None:
++        return next((w for w in self.s.watches if w.name == name), None)
++
++    def _save(self):
++        self.db.save_watches([asdict(w) for w in self.s.watches])
++
++    def add(self, name: str, max_buy: str, query: str) -> str:
++        name = name.lower()
++        if not NAME_RE.match(name):
++            return "Nom invalide : lettres minuscules, chiffres, - ou _ (30 max)."
++        if self.get(name):
++            return f"« {_e(name)} » existe déjà. Utilise /set pour la modifier."
++        if not query.strip():
++            return "Il manque les mots à chercher. Ex : <code>/add rtx3080 400 rtx 3080</code>"
++        w = Watch(name=name, query=query.strip(), max_buy=_num(max_buy), lbc_category="")
++        self.s.watches.append(w)
++        self._save()
++        return ("✅ Recherche ajoutée\n\n" + describe(w, self.s) +
++                "\n\nLance <code>/scan " + _e(name) + "</code> pour la tester.")
++
++    def remove(self, name: str) -> str:
++        w = self.get(name)
++        if not w:
++            return f"Recherche « {_e(name)} » inconnue. Voir /watches"
++        self.s.watches.remove(w)
++        self._save()
++        self.db.reset_listings(name)
++        self.db.set_override(name, None)
++        return f"🗑 « {_e(name)} » supprimée."
++
++    def set(self, name: str, field: str, value: str) -> str:
++        w = self.get(name)
++        if not w:
++            return f"Recherche « {_e(name)} » inconnue. Voir /watches"
++        field = field.lower()
++        mode = ""
++        if field.endswith(("+", "-")) and field[:-1] == "exclure":
++            field, mode = field[:-1], field[-1]
++        attr = FIELDS.get(field)
++        if not attr:
++            return "Champ inconnu. Champs : " + ", ".join(sorted(set(FIELDS) - {"catégorie"}))
++        value = value.strip()
++        if not value:
++            return "Il manque la valeur."
++        clear = value == "-"
++        reset_market = False
++        try:
++            if attr == "max_buy":
++                w.max_buy = _num(value)
++            elif attr == "query":
++                w.query, reset_market = value, True
++            elif attr == "must":
++                w.must, reset_market = ([] if clear else _list(value)), True
++            elif attr == "exclude":
++                items = _list(value)
++                if mode == "+":
++                    w.exclude += [x for x in items if x not in w.exclude]
++                elif mode == "-":
++                    w.exclude = [x for x in w.exclude if x not in items]
++                else:
++                    w.exclude = [] if clear else items
++            elif attr == "min_margin":
++                w.min_margin = None if clear else _num(value)
++            elif attr == "resale_price":
++                self.db.set_override(name, None if clear else _num(value))
++                w.resale_price = None if clear else w.resale_price
++            elif attr == "sources":
++                src = [x.lower() for x in _list(value)]
++                bad = set(src) - VALID_SOURCES
++                if bad or not src:
++                    return "Sources possibles : vinted, ebay"
++                w.sources = src
++            elif attr == "lbc_category":
++                w.lbc_category = value
++        except ValueError:
++            return "Valeur invalide : il faut un nombre (ex : 250)."
++        self._save()
++        msg = "✅ Modifié\n\n" + describe(w, self.s, self.db.get_override(name))
++        if reset_market:
++            n = self.db.reset_listings(name)
++            msg += f"\n\n🧹 Historique de prix remis à zéro ({n}) : le marché sera réappris."
++        return msg
+diff --git a/config.example.yaml b/config.example.yaml
+index d6531ec..8e36f1e 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -22,6 +22,8 @@ round_to: 5                  # LBC price rounded down to a multiple of 5 €
+ global_exclude: []           # extra words that disqualify a listing
+ 
+ # ── What to watch ──────────────────────────────────────────────────
++# Only used the FIRST time the bot starts. After that, manage watches from
++# Telegram (/add, /set, /remove). To apply edits made here, send /reload_config.
+ # query        : search text sent to Vinted/eBay
+ # max_buy      : never alert above this purchase price
+ # must         : optional. Words the TITLE must contain to count as the same
+diff --git a/tests/test_all.py b/tests/test_all.py
+index a086e63..2f90926 100644
+--- a/tests/test_all.py
++++ b/tests/test_all.py
+@@ -248,3 +248,47 @@ def test_market_commands(tmp_path):
+     m("/prix switch 230"); assert db.get_override("switch") == 230
+     m("/prix switch auto"); assert db.get_override("switch") is None
+     m("/reset switch"); assert db.recent_prices("switch") == []
++
++
++def test_watch_commands(tmp_path):
++    from app.watches import sync_on_start
++    s = Settings(watches=[Watch(name="switch", query="switch oled", max_buy=200)])
++    db = DB(str(tmp_path / "d.db"))
++    sync_on_start(s, db)
++    sent = []
++
++    def handler(req):
++        sent.append(json.loads(req.content or b"{}").get("text", ""))
++        return httpx.Response(200, json={"ok": True, "result": []})
++
++    bot = TelegramBot("T", "42", db)
++    bot.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
++    bot.scanner = Scanner(s, db, {}, bot)
++    m = lambda t: asyncio.run(bot.handle({"message": {"chat": {"id": 42}, "text": t}}))
++
++    m("/add rtx3080 400 rtx 3080")
++    assert "ajoutée" in sent[-1] and s.watches[-1].query == "rtx 3080" and s.watches[-1].max_buy == 400
++    m("/add rtx3080 400 rtx 3080"); assert "existe déjà" in sent[-1]
++    m("/add Bad! 10 x"); assert "invalide" in sent[-1]
++    m("/add gpu abc rtx"); assert "nombre" in sent[-1]
++    m("/set rtx3080 max 350"); assert s.watches[-1].max_buy == 350
++    m("/set rtx3080 mots rtx|geforce, 3080"); assert s.watches[-1].must == ["rtx|geforce", "3080"]
++    m("/set rtx3080 exclure ti, ventilateur"); assert s.watches[-1].exclude == ["ti", "ventilateur"]
++    m("/set rtx3080 exclure+ waterblock"); assert "waterblock" in s.watches[-1].exclude
++    m("/set rtx3080 exclure- ti"); assert "ti" not in s.watches[-1].exclude
++    m("/set rtx3080 marge 40"); assert s.watches[-1].min_margin == 40
++    m("/set rtx3080 prix 450"); assert db.get_override("rtx3080") == 450
++    m("/set rtx3080 sources vinted"); assert s.watches[-1].sources == ["vinted"]
++    m("/set rtx3080 sources leboncoin"); assert "Sources possibles" in sent[-1]
++    m("/set rtx3080 couleur rouge"); assert "Champ inconnu" in sent[-1]
++    m("/set rtx3080 max beaucoup"); assert "nombre" in sent[-1]
++    m("/watch rtx3080"); assert "450 € (fixe)" in sent[-1]
++
++    # persisted: a restart (fresh settings from config) gets the edited list back
++    s2 = Settings(watches=[Watch(name="switch", query="switch oled", max_buy=200)])
++    sync_on_start(s2, db)
++    assert [w.name for w in s2.watches] == ["switch", "rtx3080"]
++    assert s2.watches[1].max_buy == 350 and s2.watches[1].exclude == ["ventilateur", "waterblock"]
++
++    m("/remove rtx3080"); assert "supprimée" in sent[-1] and len(s.watches) == 1
++    m("/remove rtx3080"); assert "inconnue" in sent[-1]
